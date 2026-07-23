@@ -91,6 +91,7 @@ defmodule RabbitMQStream.Consumer.LifeCycle do
               0
           end
 
+        :ok = RabbitMQStream.Connection.subscribe_reconnect(state.connection, self())
         {:noreply, %{state | id: id, last_offset: last_offset}}
 
       err ->
@@ -119,6 +120,33 @@ defmodule RabbitMQStream.Consumer.LifeCycle do
 
     RabbitMQStream.Connection.unsubscribe(state.connection, state.id)
     :ok
+  end
+
+  # After a socket loss the connection drops every producer/subscription
+  # registration it held; the broker no longer knows about this consumer's
+  # `id` at all. Re-query the last committed offset and re-subscribe from
+  # there (idempotent, mirrors the initial `handle_continue` subscribe),
+  # putting the consumer back in the same state as a first start without
+  # disturbing anything already in-flight in the mailbox.
+  @impl true
+  def handle_info({:rabbitmq_stream, :reconnected}, state) do
+    last_offset =
+      case RabbitMQStream.Connection.query_offset(state.connection, state.stream_name, state.offset_reference) do
+        {:ok, offset} -> {:offset, offset}
+        _ -> state.initial_offset
+      end
+
+    case RabbitMQStream.Connection.subscribe(
+           state.connection,
+           state.stream_name,
+           self(),
+           last_offset,
+           state.initial_credit,
+           state.properties
+         ) do
+      {:ok, id} -> {:noreply, %{state | id: id}}
+      err -> {:stop, err, state}
+    end
   end
 
   @impl true
