@@ -280,21 +280,20 @@ defmodule RabbitMQStream.Connection.Lifecycle do
     |> handle_closing()
   end
 
-  def handle_info({key, _socket}, conn) when key in [:tcp_closed, :ssl_closed] do
-    if conn.state == :connecting do
-      Logger.warning(
-        "The connection was closed by the host, after the socket was already open, while running the authentication sequence. This could be caused by the server not having Stream Plugin active"
-      )
-    end
-
-    %{conn | close_reason: key}
-    |> handle_closing()
+  def handle_info({key, _socket}, %Connection{} = conn) when key in [:tcp_closed, :ssl_closed] do
+    handle_unexpected_close(%{conn | close_reason: key})
   end
 
-  def handle_info({key, _socket, reason}, conn) when key in [:tcp_error, :ssl_error] do
-    %{conn | close_reason: reason}
-    |> handle_closing()
+  def handle_info({key, _socket, reason}, %Connection{} = conn) when key in [:tcp_error, :ssl_error] do
+    handle_unexpected_close(%{conn | close_reason: reason})
   end
+
+  def handle_info(:reconnect, %Connection{state: :closed} = conn) do
+    {:noreply, conn, {:continue, {:connect}}}
+  end
+
+  # A stray reconnect timer must never double-connect while already connecting/open.
+  def handle_info(:reconnect, %Connection{} = conn), do: {:noreply, conn}
 
   def handle_info({:heartbeat}, conn) do
     Process.send_after(self(), {:heartbeat}, conn.options[:heartbeat] * 1000)
@@ -358,6 +357,44 @@ defmodule RabbitMQStream.Connection.Lifecycle do
       {:ok, %{conn | socket: socket, state: :connecting}}
     end
   end
+
+  # A deliberate close (client called `:close`) has already flipped `state` to
+  # `:closing`; let the existing teardown finish it. Everything else here is an
+  # UNEXPECTED loss of the socket.
+  defp handle_unexpected_close(%Connection{state: :closing} = conn), do: handle_closing(conn)
+
+  defp handle_unexpected_close(%Connection{} = conn) do
+    if conn.state == :connecting do
+      Logger.warning(
+        "The connection was closed by the host, after the socket was already open, while running the authentication sequence. This could be caused by the server not having Stream Plugin active"
+      )
+    end
+
+    Logger.warning("Stream connection lost (#{inspect(conn.close_reason)}); reconnecting.")
+
+    if is_port(conn.socket), do: conn.transport.close(conn.socket)
+
+    for {client, _data} <- Map.values(conn.request_tracker) do
+      GenServer.reply(client, {:error, {:closed, conn.close_reason}})
+    end
+
+    # A new socket means the broker lost every publisher/subscription
+    # registration; drop the stale ids so nothing lingers across the reconnect.
+    conn = %{
+      conn
+      | request_tracker: %{},
+        socket: nil,
+        state: :closed,
+        close_reason: nil,
+        publishers: %{},
+        subscriptions: %{}
+    }
+
+    Process.send_after(self(), :reconnect, reconnect_backoff_ms())
+    {:noreply, conn}
+  end
+
+  defp reconnect_backoff_ms, do: Application.get_env(:rabbitmq_stream, :reconnect_backoff_ms, 1_000)
 
   defp handle_closing(%Connection{state: :closing} = conn) do
     for request <- conn.connect_requests do
