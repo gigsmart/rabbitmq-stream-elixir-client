@@ -27,7 +27,12 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
   # the client recorded the id) is indistinguishable from declaring the SAME
   # {stream, reference} twice on one live connection. This reproduces the prod
   # crash-loop deterministically without simulating a crash.
-  test "re-declaring the same {stream, reference} on one connection currently fails" do
+  #
+  # Post-fix (Task 7): the connection now self-heals -- it deletes the stale
+  # publisher before re-declaring, so the second declare returns a fresh id
+  # instead of {:error, :precondition_failed}. The producer_reference stays
+  # stable (dedup continuity); only the connection-local id rotates.
+  test "re-declaring the same {stream, reference} self-heals to a fresh publisher" do
     # delete_stream must run (via the still-open connection) before close(),
     # so both live in the same on_exit callback -- ordering them the other
     # way around would leave delete_stream calling into an already-closed
@@ -43,11 +48,11 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
     SupervisedConnection.delete_stream(@stream)
     :ok = SupervisedConnection.create_stream(@stream)
 
-    assert {:ok, _id1} = RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
+    assert {:ok, id1} = RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
 
-    # BUG (pre-fix): the broker rejects the duplicate reference on this connection.
-    # Task 7 (idempotent declare) flips this assertion to {:ok, _id2}.
-    assert {:error, :precondition_failed} =
-             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
+    # Fixed behaviour: the connection reclaims the stale publisher and
+    # re-declares, returning a fresh id rather than precondition_failed.
+    assert {:ok, id2} = RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
+    assert id2 != id1
   end
 end

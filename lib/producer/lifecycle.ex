@@ -49,7 +49,17 @@ defmodule RabbitMQStream.Producer.LifeCycle do
   end
 
   @impl GenServer
-  def terminate(_reason, %{id: nil}), do: :ok
+  def terminate(_reason, %{id: nil} = state) do
+    # We never learned our connection-local id (e.g. the declare call timed out),
+    # but the connection tracks it by reference, so ask it to clean up the leak.
+    RabbitMQStream.Connection.delete_producer_by_reference(
+      state.connection,
+      state.stream_name,
+      state.reference_name
+    )
+
+    :ok
+  end
 
   def terminate(_reason, state) do
     RabbitMQStream.Connection.delete_producer(state.connection, state.id)

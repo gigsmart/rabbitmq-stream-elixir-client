@@ -213,10 +213,35 @@ defmodule RabbitMQStream.Connection.Handler do
   end
 
   def handle_message(%Connection{} = conn, %Response{command: :declare_producer} = response) do
-    {{pid, id}, conn} = Helpers.pop_tracker(conn, :declare_producer, response.correlation_id)
+    {{pid, {id, stream, reference}}, conn} = Helpers.pop_tracker(conn, :declare_producer, response.correlation_id)
+
+    # Only reached on a successful declare -- error codes are handled by the
+    # generic error clause above, which never records into `publishers`.
+    conn = Map.update!(conn, :publishers, &Map.put(&1, {stream, reference}, id))
 
     if pid != nil do
       GenServer.reply(pid, {:ok, id})
+    end
+
+    conn
+  end
+
+  def handle_message(%Connection{} = conn, %Response{command: :delete_producer, code: code} = response)
+      when code in [:ok, nil] do
+    {{pid, deleted_id}, conn} = Helpers.pop_tracker(conn, :delete_producer, response.correlation_id)
+
+    # Drop any {stream, reference} still pointing at the deleted id so a later
+    # re-declare doesn't try to reclaim an id the broker has already released.
+    # For the internal (caller-less) delete emitted during a self-healing
+    # re-declare, the tracker is absent so `deleted_id` is nil and nothing is
+    # pruned here -- that map entry was already removed at declare time.
+    conn =
+      Map.update!(conn, :publishers, fn pubs ->
+        pubs |> Enum.reject(fn {_key, id} -> id == deleted_id end) |> Map.new()
+      end)
+
+    if pid != nil do
+      GenServer.reply(pid, :ok)
     end
 
     conn
@@ -287,7 +312,7 @@ defmodule RabbitMQStream.Connection.Handler do
   end
 
   def handle_message(%Connection{} = conn, %Response{command: command} = response)
-      when command in [:create_stream, :delete_stream, :delete_producer, :create_super_stream, :delete_super_stream] do
+      when command in [:create_stream, :delete_stream, :create_super_stream, :delete_super_stream] do
     {{pid, _data}, conn} = Helpers.pop_tracker(conn, command, response.correlation_id)
 
     if pid != nil do

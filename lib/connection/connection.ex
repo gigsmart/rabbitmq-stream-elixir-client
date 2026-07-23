@@ -317,6 +317,24 @@ defmodule RabbitMQStream.Connection do
   end
 
   @doc """
+  Unregisters a producer identified by its `{stream_name, producer_reference}`
+  from the server.
+
+  The connection tracks the id it assigned when the producer was declared, so
+  a caller that never learned its own id (e.g. its `declare_producer` call timed
+  out) can still ask the connection to clean up the leaked registration. If no
+  publisher is currently mapped for the pair, this is a no-op and returns `:ok`.
+  """
+  def delete_producer_by_reference(server, stream_name, producer_reference)
+      when is_binary(stream_name) and
+             is_binary(producer_reference) do
+    GenServer.call(
+      server,
+      {:delete_producer_by_reference, stream_name: stream_name, producer_reference: producer_reference}
+    )
+  end
+
+  @doc """
   Queries the metadata for the provided streams, along side with a
   listing of all the brokers available in the cluster.
 
@@ -524,6 +542,7 @@ defmodule RabbitMQStream.Connection do
           connect_requests: [pid()],
           request_tracker: %{{atom(), integer()} => {pid(), any()}},
           subscriptions: %{non_neg_integer() => pid()},
+          publishers: %{{String.t(), String.t()} => non_neg_integer()},
           commands: %{
             RabbitMQStream.Message.Helpers.command() => %{min: non_neg_integer(), max: non_neg_integer()}
           },
@@ -544,6 +563,7 @@ defmodule RabbitMQStream.Connection do
     producer_sequence: 1,
     subscriber_sequence: 1,
     subscriptions: %{},
+    publishers: %{},
     state: :closed,
     peer_properties: [],
     connection_properties: [],

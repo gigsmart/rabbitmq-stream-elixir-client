@@ -127,7 +127,6 @@ defmodule RabbitMQStream.Connection.Lifecycle do
   def handle_call({command, opts}, from, %Connection{} = conn)
       when command in [
              :query_offset,
-             :delete_producer,
              :query_metadata,
              :query_producer_sequence,
              :delete_stream,
@@ -161,14 +160,60 @@ defmodule RabbitMQStream.Connection.Lifecycle do
   end
 
   def handle_call({:declare_producer, opts}, from, %Connection{} = conn) do
+    stream = opts[:stream_name]
+    reference = opts[:producer_reference]
+
+    conn =
+      case Map.get(conn.publishers, {stream, reference}) do
+        nil ->
+          conn
+
+        stale_id ->
+          # Reclaim a leaked/duplicate registration so the broker won't reject
+          # this declare with precondition_failed. This internal delete is sent
+          # without a tracker `from`, so its response is caller-less; the map
+          # entry is dropped here rather than waiting on that response.
+          conn
+          |> Map.update!(:publishers, &Map.delete(&1, {stream, reference}))
+          |> send_request(:delete_producer, producer_id: stale_id)
+      end
+
     {id, conn} = Map.get_and_update!(conn, :producer_sequence, &{&1, &1 + 1})
 
     conn =
       conn
-      |> Helpers.push_tracker(:declare_producer, from, id)
+      |> Helpers.push_tracker(:declare_producer, from, {id, stream, reference})
       |> send_request(:declare_producer, opts ++ [id: id])
 
     {:noreply, conn}
+  end
+
+  def handle_call({:delete_producer, opts}, from, %Connection{} = conn) do
+    conn =
+      conn
+      |> Helpers.push_tracker(:delete_producer, from, opts[:producer_id])
+      |> send_request(:delete_producer, opts)
+
+    {:noreply, conn}
+  end
+
+  def handle_call({:delete_producer_by_reference, opts}, from, %Connection{} = conn) do
+    stream = opts[:stream_name]
+    reference = opts[:producer_reference]
+
+    case Map.get(conn.publishers, {stream, reference}) do
+      nil ->
+        # Nothing registered for this pair -- cleanup is a no-op.
+        {:reply, :ok, conn}
+
+      id ->
+        conn =
+          conn
+          |> Helpers.push_tracker(:delete_producer, from, id)
+          |> send_request(:delete_producer, producer_id: id)
+
+        {:noreply, conn}
+    end
   end
 
   @impl GenServer
