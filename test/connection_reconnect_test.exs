@@ -52,6 +52,26 @@ defmodule RabbitMQStreamTest.ConnectionReconnect do
     assert {:ok, _} = RabbitMQStream.Connection.declare_producer(Conn, @stream, "reconnect-ref")
   end
 
+  test "a stray tcp_closed after a deliberate close does not resurrect the connection" do
+    conn_pid = Process.whereis(Conn)
+    %{socket: socket, state: :open} = :sys.get_state(conn_pid)
+
+    # Deliberate close: client-initiated, goes :open -> :closing -> :closed.
+    :ok = Conn.close()
+
+    assert eventually(fn -> match?(%{state: :closed}, :sys.get_state(conn_pid)) end)
+
+    # A stray FIN arriving right after the close handshake (or an
+    # auth/vhost-rejection close) must NOT be treated as an unexpected loss.
+    send(conn_pid, {:tcp_closed, socket})
+
+    # Wait past the reconnect backoff window (default 1000ms) to give a
+    # buggy implementation time to schedule and fire :reconnect.
+    Process.sleep(1_500)
+
+    assert %{state: :closed} = :sys.get_state(conn_pid)
+  end
+
   defp eventually(fun, tries \\ 50) do
     cond do
       tries == 0 ->

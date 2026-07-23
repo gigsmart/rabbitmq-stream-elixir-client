@@ -363,6 +363,16 @@ defmodule RabbitMQStream.Connection.Lifecycle do
   # UNEXPECTED loss of the socket.
   defp handle_unexpected_close(%Connection{state: :closing} = conn), do: handle_closing(conn)
 
+  # Once the connection has reached the terminal `:closed` state (via a
+  # deliberate `close/0` or an auth/vhost failure during handshake), a
+  # trailing `tcp_closed`/`ssl_closed`/`tcp_error`/`ssl_error` message is a
+  # stale FIN from the already-torn-down socket, not a new unexpected loss.
+  # Without this clause the general clause below would fire, scheduling a
+  # `:reconnect` that the `:reconnect` guard permits (since state == :closed),
+  # resurrecting a deliberately-closed connection or looping reconnect
+  # attempts against rejected credentials.
+  defp handle_unexpected_close(%Connection{state: :closed} = conn), do: {:noreply, conn}
+
   defp handle_unexpected_close(%Connection{} = conn) do
     if conn.state == :connecting do
       Logger.warning(
