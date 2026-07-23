@@ -518,6 +518,15 @@ defmodule RabbitMQStream.Connection do
     GenServer.call(server, {:supports?, command, version})
   end
 
+  @doc """
+  Register `pid` to receive `{:rabbitmq_stream, :reconnected}` whenever this
+  connection recovers its socket after an unexpected loss. Idempotent; the pid is
+  monitored and pruned automatically when it dies.
+  """
+  def subscribe_reconnect(server, pid) when is_pid(pid) do
+    GenServer.call(server, {:subscribe_reconnect, pid})
+  end
+
   @type offset :: :first | :last | :next | {:offset, non_neg_integer()} | {:timestamp, integer()}
   @type connection_options :: [connection_option]
   @type connection_option ::
@@ -543,6 +552,8 @@ defmodule RabbitMQStream.Connection do
           request_tracker: %{{atom(), integer()} => {pid(), any()}},
           subscriptions: %{non_neg_integer() => pid()},
           publishers: %{{String.t(), String.t()} => non_neg_integer()},
+          reconnect_listeners: %{pid() => reference()},
+          notify_on_open: boolean(),
           commands: %{
             RabbitMQStream.Message.Helpers.command() => %{min: non_neg_integer(), max: non_neg_integer()}
           },
@@ -564,6 +575,8 @@ defmodule RabbitMQStream.Connection do
     subscriber_sequence: 1,
     subscriptions: %{},
     publishers: %{},
+    reconnect_listeners: %{},
+    notify_on_open: false,
     state: :closed,
     peer_properties: [],
     connection_properties: [],

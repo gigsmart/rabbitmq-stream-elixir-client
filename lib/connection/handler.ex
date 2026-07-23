@@ -177,6 +177,7 @@ defmodule RabbitMQStream.Connection.Handler do
     send(self(), :flush_request_buffer)
 
     %{conn | state: :open, connect_requests: [], connection_properties: response.data.connection_properties}
+    |> maybe_notify_reconnect()
   end
 
   def handle_message(
@@ -297,7 +298,9 @@ defmodule RabbitMQStream.Connection.Handler do
     end
 
     send(self(), :flush_request_buffer)
+
     %{conn | state: :open, connect_requests: [], commands: commands}
+    |> maybe_notify_reconnect()
   end
 
   def handle_message(%Connection{} = conn, %Response{command: command, data: data} = response)
@@ -338,4 +341,14 @@ defmodule RabbitMQStream.Connection.Handler do
       )
     end
   end
+
+  defp maybe_notify_reconnect(%Connection{notify_on_open: true} = conn) do
+    for pid <- Map.keys(conn.reconnect_listeners) do
+      send(pid, {:rabbitmq_stream, :reconnected})
+    end
+
+    %{conn | notify_on_open: false}
+  end
+
+  defp maybe_notify_reconnect(%Connection{} = conn), do: conn
 end

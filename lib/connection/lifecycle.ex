@@ -111,6 +111,10 @@ defmodule RabbitMQStream.Connection.Lifecycle do
     {:noreply, conn}
   end
 
+  def handle_call({:subscribe_reconnect, pid}, _from, %Connection{} = conn) do
+    {:reply, :ok, ensure_reconnect_listener(conn, pid)}
+  end
+
   def handle_call({:supports?, command, version}, _from, %Connection{} = conn) do
     flag =
       case conn.commands do
@@ -332,6 +336,13 @@ defmodule RabbitMQStream.Connection.Lifecycle do
     {:noreply, %{conn | request_buffer: :queue.new()}}
   end
 
+  def handle_info({:DOWN, ref, :process, pid, _reason}, %Connection{reconnect_listeners: listeners} = conn) do
+    case listeners do
+      %{^pid => ^ref} -> {:noreply, %{conn | reconnect_listeners: Map.delete(listeners, pid)}}
+      _ -> {:noreply, conn}
+    end
+  end
+
   @impl GenServer
   def handle_continue({:connect}, %Connection{state: :closed} = conn) do
     Logger.debug("Connecting to server: #{conn.options[:host]}:#{conn.options[:port]}")
@@ -397,6 +408,9 @@ defmodule RabbitMQStream.Connection.Lifecycle do
 
     # A new socket means the broker lost every publisher/subscription
     # registration; drop the stale ids so nothing lingers across the reconnect.
+    # `reconnect_listeners` is intentionally absent from this map update, so it
+    # survives the reset; `notify_on_open` is armed so the post-reconnect
+    # `:open` transition (in `Handler`) tells every registered listener.
     conn = %{
       conn
       | request_tracker: %{},
@@ -404,7 +418,8 @@ defmodule RabbitMQStream.Connection.Lifecycle do
         state: :closed,
         close_reason: nil,
         publishers: %{},
-        subscriptions: %{}
+        subscriptions: %{},
+        notify_on_open: true
     }
 
     Process.send_after(self(), :reconnect, reconnect_backoff_ms())
@@ -412,6 +427,15 @@ defmodule RabbitMQStream.Connection.Lifecycle do
   end
 
   defp reconnect_backoff_ms, do: Application.get_env(:rabbitmq_stream, :reconnect_backoff_ms, 1_000)
+
+  defp ensure_reconnect_listener(%Connection{reconnect_listeners: listeners} = conn, pid) do
+    if Map.has_key?(listeners, pid) do
+      conn
+    else
+      ref = Process.monitor(pid)
+      %{conn | reconnect_listeners: Map.put(listeners, pid, ref)}
+    end
+  end
 
   defp handle_closing(%Connection{state: :closing} = conn) do
     for request <- conn.connect_requests do
