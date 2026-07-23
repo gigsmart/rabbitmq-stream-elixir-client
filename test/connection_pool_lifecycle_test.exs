@@ -10,7 +10,12 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
   end
 
   setup do
-    {:ok, _conn} = SupervisedConnection.start_link(host: "localhost", vhost: "/")
+    {:ok, conn} = SupervisedConnection.start_link(host: "localhost", vhost: "/")
+    # Unlink so ExUnit force-killing the test process on an assertion failure
+    # doesn't take SupervisedConnection down with it -- that's what lets the
+    # on_exit/1 cleanup below (which runs afterwards, in its own process)
+    # still reach a live connection to delete the stream.
+    Process.unlink(conn)
     :ok = SupervisedConnection.connect()
     :ok
   end
@@ -23,6 +28,19 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
   # {stream, reference} twice on one live connection. This reproduces the prod
   # crash-loop deterministically without simulating a crash.
   test "re-declaring the same {stream, reference} on one connection currently fails" do
+    # delete_stream must run (via the still-open connection) before close(),
+    # so both live in the same on_exit callback -- ordering them the other
+    # way around would leave delete_stream calling into an already-closed
+    # connection and time out.
+    on_exit(fn ->
+      SupervisedConnection.delete_stream(@stream)
+      SupervisedConnection.close()
+    end)
+
+    # Throwaway pre-emptive delete: self-heals a stream leaked by a prior
+    # failed run so this test is reliably re-runnable instead of failing
+    # with a confusing {:error, :stream_already_exists}.
+    SupervisedConnection.delete_stream(@stream)
     :ok = SupervisedConnection.create_stream(@stream)
 
     assert {:ok, _id1} = RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
@@ -31,13 +49,5 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
     # Task 7 (idempotent declare) flips this assertion to {:ok, _id2}.
     assert {:error, :precondition_failed} =
              RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
-
-    # NOTE: cleanup is inline (not via on_exit/1) to match this suite's existing
-    # convention (see producer_test.exs). ExUnit force-kills the test process
-    # after the test body returns; SupervisedConnection is start_link-linked to
-    # that process (not trap_exit), so it is already dead by the time an
-    # on_exit callback would run in its own, later process -- confirmed
-    # reproducible with a bare `Agent.start_link` too, independent of this lib.
-    SupervisedConnection.delete_stream(@stream)
   end
 end
