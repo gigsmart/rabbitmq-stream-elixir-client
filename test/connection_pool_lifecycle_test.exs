@@ -40,6 +40,15 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
     on_exit(fn ->
       SupervisedConnection.delete_stream(@stream)
       SupervisedConnection.close()
+      # SupervisedConnection is registered under a fixed module name shared by
+      # every test in this file (it's never re-declared per test), and close/0
+      # only transitions the connection's protocol state to :closed -- it does
+      # NOT stop the GenServer or free the registered name. Without an explicit
+      # stop/0 here, the next test's setup's start_link/1 would deterministically
+      # hit {:error, {:already_started, pid}}. GenServer.stop/1 blocks until the
+      # process has actually terminated, so the name is guaranteed free before
+      # the next test's setup runs.
+      SupervisedConnection.stop()
     end)
 
     # Throwaway pre-emptive delete: self-heals a stream leaked by a prior
@@ -54,5 +63,84 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
     # re-declares, returning a fresh id rather than precondition_failed.
     assert {:ok, id2} = RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream, @reference)
     assert id2 != id1
+  end
+
+  @stream2 "pool-lifecycle-declare-02"
+  @reference2 "pool-lifecycle-ref-02"
+
+  test "delete_producer_by_reference/3 removes a registered publisher" do
+    on_exit(fn ->
+      SupervisedConnection.delete_stream(@stream2)
+      SupervisedConnection.close()
+      # See the comment in the first test's on_exit: stop/0 is required to
+      # free the shared registered name for the next test's setup.
+      SupervisedConnection.stop()
+    end)
+
+    SupervisedConnection.delete_stream(@stream2)
+    :ok = SupervisedConnection.create_stream(@stream2)
+
+    assert {:ok, id1} =
+             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream2, @reference2)
+
+    assert :ok =
+             RabbitMQStream.Connection.delete_producer_by_reference(SupervisedConnection, @stream2, @reference2)
+
+    assert {:ok, id2} =
+             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream2, @reference2)
+
+    assert id2 != id1
+  end
+
+  @stream3 "pool-lifecycle-declare-03"
+  @reference3 "pool-lifecycle-ref-03"
+
+  test "delete_producer_by_reference/3 on an unregistered {stream, reference} is a no-op" do
+    on_exit(fn ->
+      SupervisedConnection.delete_stream(@stream3)
+      SupervisedConnection.close()
+      # See the comment in the first test's on_exit: stop/0 is required to
+      # free the shared registered name for the next test's setup.
+      SupervisedConnection.stop()
+    end)
+
+    SupervisedConnection.delete_stream(@stream3)
+    :ok = SupervisedConnection.create_stream(@stream3)
+
+    # Nothing has ever been declared for this {stream, reference} pair on
+    # this connection -- deleting it must not crash and must still return :ok.
+    assert :ok =
+             RabbitMQStream.Connection.delete_producer_by_reference(SupervisedConnection, @stream3, @reference3)
+  end
+
+  @stream4 "pool-lifecycle-declare-04"
+  @reference4 "pool-lifecycle-ref-04"
+
+  test "declaring the same {stream, reference} repeatedly self-heals every time (no accumulation)" do
+    on_exit(fn ->
+      SupervisedConnection.delete_stream(@stream4)
+      SupervisedConnection.close()
+      # See the comment in the first test's on_exit: stop/0 is required to
+      # free the shared registered name for the next test's setup.
+      SupervisedConnection.stop()
+    end)
+
+    SupervisedConnection.delete_stream(@stream4)
+    :ok = SupervisedConnection.create_stream(@stream4)
+
+    assert {:ok, id1} =
+             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream4, @reference4)
+
+    assert {:ok, id2} =
+             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream4, @reference4)
+
+    assert {:ok, id3} =
+             RabbitMQStream.Connection.declare_producer(SupervisedConnection, @stream4, @reference4)
+
+    # Reference is stable across repeated re-declares; the connection-local id
+    # rotates each time -- no precondition_failed, no id accumulation.
+    assert id1 != id2
+    assert id2 != id3
+    assert id1 != id3
   end
 end

@@ -52,17 +52,29 @@ defmodule RabbitMQStream.Producer.LifeCycle do
   def terminate(_reason, %{id: nil} = state) do
     # We never learned our connection-local id (e.g. the declare call timed out),
     # but the connection tracks it by reference, so ask it to clean up the leak.
-    RabbitMQStream.Connection.delete_producer_by_reference(
-      state.connection,
-      state.stream_name,
-      state.reference_name
-    )
+    safe_cleanup(fn ->
+      RabbitMQStream.Connection.delete_producer_by_reference(
+        state.connection,
+        state.stream_name,
+        state.reference_name
+      )
+    end)
 
     :ok
   end
 
   def terminate(_reason, state) do
-    RabbitMQStream.Connection.delete_producer(state.connection, state.id)
+    safe_cleanup(fn -> RabbitMQStream.Connection.delete_producer(state.connection, state.id) end)
     :ok
+  end
+
+  # During app-wide shutdown the connection process may already be down by
+  # the time a producer's terminate/2 runs its cleanup GenServer.call. Treat
+  # that as nothing to clean up rather than letting the exit propagate out of
+  # terminate/2.
+  defp safe_cleanup(fun) do
+    fun.()
+  catch
+    :exit, _ -> :ok
   end
 end
