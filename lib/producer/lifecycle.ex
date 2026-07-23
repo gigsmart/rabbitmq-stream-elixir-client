@@ -30,11 +30,9 @@ defmodule RabbitMQStream.Producer.LifeCycle do
         state
       end
 
-    with {:ok, id} <-
-           RabbitMQStream.Connection.declare_producer(state.connection, state.stream_name, state.reference_name),
-         {:ok, sequence} <-
-           RabbitMQStream.Connection.query_producer_sequence(state.connection, state.stream_name, state.reference_name) do
-      {:noreply, %{state | id: id, sequence: sequence + 1}}
+    with {:ok, state} <- declare_and_refresh(state) do
+      :ok = RabbitMQStream.Connection.subscribe_reconnect(state.connection, self())
+      {:noreply, state}
     else
       err ->
         {:stop, err, state}
@@ -46,6 +44,30 @@ defmodule RabbitMQStream.Producer.LifeCycle do
     :ok = RabbitMQStream.Connection.publish(state.connection, state.id, state.sequence, message, filter_value)
 
     {:noreply, %{state | sequence: state.sequence + 1}}
+  end
+
+  # After a socket loss the connection drops every producer/subscription
+  # registration it held; the broker no longer knows about this producer's
+  # `id` at all. Re-declaring (idempotent by `reference_name`) and refreshing
+  # the sequence puts the producer back in the same state as a first start,
+  # without disturbing anything already in-flight in the mailbox.
+  @impl GenServer
+  def handle_info({:rabbitmq_stream, :reconnected}, %RabbitMQStream.Producer{} = state) do
+    with {:ok, state} <- declare_and_refresh(state) do
+      {:noreply, state}
+    else
+      err ->
+        {:stop, err, state}
+    end
+  end
+
+  defp declare_and_refresh(%RabbitMQStream.Producer{} = state) do
+    with {:ok, id} <-
+           RabbitMQStream.Connection.declare_producer(state.connection, state.stream_name, state.reference_name),
+         {:ok, sequence} <-
+           RabbitMQStream.Connection.query_producer_sequence(state.connection, state.stream_name, state.reference_name) do
+      {:ok, %{state | id: id, sequence: sequence + 1}}
+    end
   end
 
   @impl GenServer

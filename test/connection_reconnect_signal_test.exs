@@ -38,4 +38,54 @@ defmodule RabbitMQStreamTest.ConnectionReconnectSignal do
         loop(parent)
     end
   end
+
+  @stream "reconnect-signal-prod-01"
+
+  test "a producer re-declares after the connection reconnects" do
+    :ok = Conn.create_stream(@stream)
+
+    {:ok, prod} =
+      RabbitMQStream.Producer.start_link(
+        connection: Conn,
+        stream_name: @stream,
+        reference_name: "reconnect-signal-ref"
+      )
+
+    %{id: id1} = :sys.get_state(prod)
+    assert is_integer(id1)
+
+    %{socket: socket} = :sys.get_state(Process.whereis(Conn))
+    :gen_tcp.close(socket)
+    send(Process.whereis(Conn), {:tcp_closed, socket})
+
+    # A fresh `id` (not just *an* integer -- id1 was already one) is the only
+    # observable proof that the producer actually re-ran declare_producer
+    # rather than silently keeping its pre-loss state.
+    assert eventually(fn ->
+             match?(%{id: id} when is_integer(id) and id != id1, :sys.get_state(prod))
+           end)
+
+    assert Process.alive?(prod)
+
+    # Cleanup at the end of the test body, not via `on_exit/1`: this bare,
+    # unsupervised `Conn` is linked only to the test process, which is already
+    # gone by the time `on_exit` callbacks run -- so `on_exit` would find no
+    # process to call `delete_stream` on. Mirrors the direct-cleanup pattern
+    # in `test/producer_test.exs`.
+    Conn.delete_stream(@stream)
+  end
+
+  defp eventually(fun, tries \\ 50) do
+    cond do
+      tries == 0 ->
+        false
+
+      fun.() ->
+        true
+
+      true ->
+        Process.sleep(100)
+        eventually(fun, tries - 1)
+    end
+  end
 end
