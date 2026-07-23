@@ -143,4 +143,38 @@ defmodule RabbitMQStreamTest.ConnectionPoolLifecycle do
     assert id2 != id3
     assert id1 != id3
   end
+
+  @c_stream "pool-lifecycle-subscribe-01"
+
+  # Probe: does the consumer subscribe path have the same producer-style leak
+  # (Task 7)? Producers leak because the broker rejects a duplicate publisher
+  # for the same {stream, reference} on one connection with precondition_failed.
+  # Subscribe has no client-supplied reference -- the connection assigns an
+  # auto-incrementing subscriber_sequence id per call, so two subscribes to the
+  # SAME stream on the same connection should get DIFFERENT subscription ids
+  # and both succeed, with no broker-side rejection. This test proves (or
+  # disproves) that hypothesis instead of assuming it.
+  test "a consumer that dies without unsubscribe can be replaced without wedging" do
+    on_exit(fn ->
+      SupervisedConnection.delete_stream(@c_stream)
+      SupervisedConnection.close()
+      # See the comment in the first test's on_exit: stop/0 is required to
+      # free the shared registered name for the next test's setup.
+      SupervisedConnection.stop()
+    end)
+
+    # Throwaway pre-emptive delete: self-heals a stream leaked by a prior
+    # failed run so this test is reliably re-runnable.
+    SupervisedConnection.delete_stream(@c_stream)
+    :ok = SupervisedConnection.create_stream(@c_stream)
+
+    task = fn ->
+      RabbitMQStream.Connection.subscribe(SupervisedConnection, @c_stream, self(), :next, 50_000, [])
+    end
+
+    assert {:ok, sub1} = task.()
+    # Simulate a dead subscriber that never unsubscribed, then a fresh one:
+    assert {:ok, sub2} = task.()
+    assert sub2 != sub1
+  end
 end
