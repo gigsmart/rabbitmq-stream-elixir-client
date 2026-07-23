@@ -46,6 +46,11 @@ defmodule RabbitMQStream.SuperConsumer.Manager do
         )
     end
 
+    # Unlike SuperProducer.Manager, we do NOT persist the resolved
+    # {pool_mod, pool_ref} back into state.connection: the consumer Manager has
+    # no post-init route/re-checkout path (no publish handler that resolves
+    # partitions on the fly), so the resolved pool is never needed again after
+    # this handle_continue completes.
     {:noreply, state, :hibernate}
   end
 end

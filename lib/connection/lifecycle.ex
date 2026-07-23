@@ -348,6 +348,13 @@ defmodule RabbitMQStream.Connection.Lifecycle do
     else
       _ ->
         Logger.error("Failed to connect to #{conn.options[:host]}:#{conn.options[:port]}")
+
+        # The broker was unreachable at connect time (e.g. still down mid-bounce
+        # when the reconnect timer fired). `conn` is already `:closed`, so leaving
+        # it here with no timer would strand a zombie -- exactly what the
+        # reconnect FSM exists to prevent. Reschedule with the same backoff; the
+        # `handle_info(:reconnect, %{state: :closed})` guard permits the retry.
+        Process.send_after(self(), :reconnect, reconnect_backoff_ms())
         {:noreply, conn}
     end
   end

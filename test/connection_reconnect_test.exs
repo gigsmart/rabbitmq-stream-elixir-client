@@ -1,11 +1,17 @@
 defmodule RabbitMQStreamTest.ConnectionReconnect do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   @moduletag :v3_11
   @moduletag :v3_12
   @moduletag :v3_13
 
   defmodule Conn do
+    use RabbitMQStream.Connection
+  end
+
+  defmodule Unreachable do
     use RabbitMQStream.Connection
   end
 
@@ -70,6 +76,61 @@ defmodule RabbitMQStreamTest.ConnectionReconnect do
     Process.sleep(1_500)
 
     assert %{state: :closed} = :sys.get_state(conn_pid)
+  end
+
+  test "keeps retrying when the broker is unreachable at retry time (no zombie)" do
+    # Short backoff so several retry windows elapse inside the test.
+    prev = Application.get_env(:rabbitmq_stream, :reconnect_backoff_ms)
+    Application.put_env(:rabbitmq_stream, :reconnect_backoff_ms, 50)
+
+    # Point at a port with no listener. localhost:5599 is verified free in the
+    # environment setup; every connect attempt will fail at the TCP layer.
+    {:ok, pid} = Unreachable.start_link(host: "localhost", port: 5599, lazy: true)
+
+    on_exit(fn ->
+      # Restore exactly: when unset before, DELETE it -- putting nil back makes
+      # get_env return nil instead of the 1_000 default and poisons other tests.
+      if prev == nil do
+        Application.delete_env(:rabbitmq_stream, :reconnect_backoff_ms)
+      else
+        Application.put_env(:rabbitmq_stream, :reconnect_backoff_ms, prev)
+      end
+
+      try do
+        Unreachable.stop()
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    # A lazy connection sits in :closed. Kick the reconnect FSM once: this runs
+    # handle_info(:reconnect, %{state: :closed}) -> handle_continue({:connect}),
+    # which is the exact "broker unreachable at retry time" path. Each failed
+    # attempt logs one "Failed to connect ..." line.
+    log =
+      capture_log(fn ->
+        send(pid, :reconnect)
+        # ~6 backoff windows: proves it keeps attempting, not that it fired once.
+        Process.sleep(350)
+      end)
+
+    attempts =
+      log
+      |> String.split("Failed to connect to localhost:5599")
+      |> length()
+      |> Kernel.-(1)
+
+    # MORE THAN ONE attempt => it rescheduled after the first failure instead of
+    # giving up. (Deterministic on the reschedule; we assert "keeps attempting",
+    # not "recovers when the broker returns" -- the latter can't be staged in
+    # this suite without a controllable listener on 5599.)
+    assert attempts > 1,
+           "expected the connection to keep retrying (>1 attempt), got #{attempts}"
+
+    # It stays alive and parked in :closed between attempts -- a live retrying
+    # FSM, never a crashed process nor a resurrected/open one.
+    assert Process.alive?(pid)
+    assert %{state: :closed} = :sys.get_state(pid)
   end
 
   defp eventually(fun, tries \\ 50) do
